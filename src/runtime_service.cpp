@@ -220,6 +220,9 @@ Status Socket::shutdown_both() {
   if (!valid()) return Status::error(StatusCode::CLOSED, "socket is not open");
 #ifdef _WIN32
   ::shutdown(static_cast<NativeSocket>(handle_), SD_BOTH);
+  // On Windows that does not wake a read that already waits. It would go on waiting until the
+  // peer closes, or the system gives up on a silent one after two minutes.
+  CancelIoEx(reinterpret_cast<HANDLE>(handle_), nullptr);
 #else
   ::shutdown(static_cast<NativeSocket>(handle_), SHUT_RDWR);
 #endif

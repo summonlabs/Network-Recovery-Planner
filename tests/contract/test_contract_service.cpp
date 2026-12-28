@@ -2,6 +2,7 @@
 // Copyright 2026 Summon Software Labs. Apache License 2.0.
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -149,6 +150,23 @@ NRP_TEST(contract, connections_that_never_say_hello_are_bounded) {
   reader.join();
   NRP_CHECK(bounded);
   NRP_CHECK(host.server->stats().connections_rejected > 0);
+}
+
+NRP_TEST(contract, shutdown_does_not_wait_for_a_silent_peer) {
+  const Host host;
+  Result<transport::Socket> silent = host.raw();
+  NRP_REQUIRE(silent.ok());
+  NRP_CHECK(comes_true([&host] { return host.server->stats().connections_accepted == 1; }));
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));  // the server is reading now
+  std::atomic<bool> stopped{false};
+  std::thread stopper([&host, &stopped] {
+    (void)host.server->shutdown();
+    stopped.store(true);
+  });
+  const bool prompt = comes_true([&stopped] { return stopped.load(); });
+  silent.value().close();
+  stopper.join();
+  NRP_CHECK(prompt);
 }
 
 NRP_TEST(contract, a_refusal_reaches_a_peer_that_is_still_sending) {
