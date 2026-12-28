@@ -372,6 +372,21 @@ Scenario random_instance(std::uint64_t seed, std::uint32_t index) {
   return scenario;
 }
 
+/// Reads a decimal number no larger than the limit: digits only, nothing before or behind.
+bool parse_number(const std::string& text, std::uint64_t limit, std::uint64_t* out) {
+  if (text.empty()) return false;
+  std::uint64_t value = 0;
+  for (const char c : text) {
+    if (c < '0' || c > '9') return false;
+    const auto digit = static_cast<std::uint64_t>(c - '0');
+    if (value > (UINT64_MAX - digit) / 10) return false;
+    value = value * 10 + digit;
+  }
+  if (value > limit) return false;
+  *out = value;
+  return true;
+}
+
 bool select_scenario(const std::string& name, std::uint64_t steps, Scenario* out, Status* status) {
   if (name.empty() || name == "teaching") {
     *out = teaching(steps);
@@ -404,10 +419,14 @@ bool select_scenario(const std::string& name, std::uint64_t steps, Scenario* out
       *status = Status::error(StatusCode::INVALID_ARGUMENT, "expected random:SEED:CASE");
       return false;
     }
-    const std::uint64_t seed = std::strtoull(rest.substr(0, colon).c_str(), nullptr, 10);
-    const std::uint32_t index =
-        static_cast<std::uint32_t>(std::strtoul(rest.substr(colon + 1).c_str(), nullptr, 10));
-    *out = random_instance(seed, index);
+    std::uint64_t seed = 0;
+    std::uint64_t index = 0;
+    if (!parse_number(rest.substr(0, colon), UINT64_MAX, &seed) ||
+        !parse_number(rest.substr(colon + 1), UINT32_MAX, &index)) {
+      *status = Status::error(StatusCode::INVALID_ARGUMENT, "expected random:SEED:CASE");
+      return false;
+    }
+    *out = random_instance(seed, static_cast<std::uint32_t>(index));
     return true;
   }
   *status = Status::error(StatusCode::INVALID_ARGUMENT, "unknown scenario: " + name);
@@ -439,8 +458,11 @@ int main(int argc, char** argv) {
   }
   if (command == "plan" || command == "validate" || command == "reference") {
     const std::string scenario_name = argument(argc, argv, "--scenario", "teaching");
-    const std::uint64_t steps =
-        std::strtoull(argument(argc, argv, "--steps", "6").c_str(), nullptr, 10);
+    std::uint64_t steps = 0;
+    if (!parse_number(argument(argc, argv, "--steps", "6"), UINT64_MAX, &steps)) {
+      std::fprintf(stderr, "--steps is not a number\n");
+      return 1;
+    }
     Scenario scenario;
     Status status = Status::success();
     if (!select_scenario(scenario_name, steps, &scenario, &status)) {
@@ -455,7 +477,10 @@ int main(int argc, char** argv) {
       if (result.plan.has_value()) {
         const ValidationReport report = validate_plan(scenario.request, *result.plan);
         std::printf("validation: %s\n", report.valid ? "VALID" : "INVALID");
-        if (!report.valid) std::fputs(report.render().c_str(), stdout);
+        if (!report.valid) {
+          std::fputs(report.render().c_str(), stdout);
+          return 3;
+        }
       }
       return 0;
     }
@@ -482,8 +507,11 @@ int main(int argc, char** argv) {
   }
   if (command == "store") {
     const std::string path = argument(argc, argv, "--path", "");
-    const std::uint64_t records =
-        std::strtoull(argument(argc, argv, "--records", "4").c_str(), nullptr, 10);
+    std::uint64_t records = 0;
+    if (!parse_number(argument(argc, argv, "--records", "4"), UINT64_MAX, &records)) {
+      std::fprintf(stderr, "--records is not a number\n");
+      return 1;
+    }
     if (path.empty()) {
       std::fprintf(stderr, "--path is required\n");
       return 1;

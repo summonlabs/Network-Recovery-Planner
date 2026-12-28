@@ -11,10 +11,12 @@ with the fix that landed.
 | `SessionRegistry::mutex_` | `SessionRegistry` | session table, high water mark, next id | table lookup/update only |
 | `PlannerService::Impl::queue_mutex` | `PlannerService` | work queue, `stopping`, queue high water | enqueue/dequeue and shutdown drain |
 | `PlannerService::Impl::durable_mutex` | `PlannerService` | `DurableStore` (not thread safe by itself) | store append/snapshot |
+| `PlannerService::Impl::shutdown_mutex` | `PlannerService` | the right to shut down | the whole of `shutdown()`; taken before every other lock |
 | `JobState::mutex` | submitting thread and worker | job status, result, done flag | result hand-off only |
 | `PlanningServer::Impl::connections_mutex` | `PlanningServer` | connection socket list | accept registration and shutdown sweep |
 
-There is no lock hierarchy in which one of these is taken while another is held:
+Apart from `shutdown_mutex`, which only `shutdown()` takes and always first, there is no
+lock hierarchy in which one of these is taken while another is held:
 planning and store access happen strictly after the queue lock is released, and the
 session registry is never entered from inside the store or the queue.
 

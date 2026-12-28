@@ -22,12 +22,15 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <memory>
 #include <string>
 
 #ifdef _WIN32
 #include <io.h>
 #include <windows.h>
 #else
+#include <fcntl.h>
+#include <sys/file.h>
 #include <unistd.h>
 #endif
 
@@ -164,6 +167,7 @@ ScanResult scan_records(const std::vector<std::uint8_t>& bytes,
       DurableRecord record;
       record.type = static_cast<RecordType>(raw_type);
       record.sequence = Sequence{sequence};
+      record.epoch = Epoch::from_value(read_u64(header + 20));
       record.payload.assign(payload, payload + payload_length);
       result.records.push_back(std::move(record));
     }
@@ -205,6 +209,72 @@ Status read_file(const std::string& path, std::uint64_t max_bytes, std::vector<s
   if (short_read) return Status::error(StatusCode::IO_ERROR, "short read from " + path);
   return Status::success();
 }
+
+/// Whether the file is there. An answer the file system refuses is not an absence.
+Status file_present(const std::filesystem::path& path, bool* present) {
+  std::error_code ec;
+  *present = std::filesystem::exists(path, ec);
+  if (ec) return Status::error(StatusCode::IO_ERROR, "cannot look at " + path.string() + ": " + ec.message());
+  return Status::success();
+}
+
+/// A payload that could not be read back would keep the store from ever opening again.
+Status check_payload(RecordType type, const std::vector<std::uint8_t>& payload) {
+  CanonicalReader reader(payload);
+  if (type == RecordType::FENCE) {
+    Fence fence;
+    const Status status = decode_fence(reader, &fence);
+    if (!status.ok()) return Status::error(StatusCode::INVALID_ARGUMENT, "fence is not readable: " + status.message());
+  } else if (type == RecordType::BOOT) {
+    (void)reader.u32();
+    for (int field = 0; field < 4; ++field) (void)reader.u64();
+    if (!reader.ok()) return Status::error(StatusCode::INVALID_ARGUMENT, "boot record is not readable");
+  }
+  return Status::success();
+}
+
+/// The lock beside the journal. The operating system releases it with the process.
+class StoreLock {
+ public:
+  StoreLock() = default;
+  StoreLock(const StoreLock&) = delete;
+  StoreLock& operator=(const StoreLock&) = delete;
+  ~StoreLock() {
+#ifdef _WIN32
+    if (handle_ != INVALID_HANDLE_VALUE) CloseHandle(handle_);
+#else
+    if (handle_ >= 0) ::close(handle_);
+#endif
+  }
+
+  static Status take(const std::string& path, std::shared_ptr<void>* out) {
+    const auto lock = std::make_shared<StoreLock>();
+    const Status busy = Status::error(StatusCode::CONFLICT, "store is already open in a live incarnation");
+#ifdef _WIN32
+    lock->handle_ = CreateFileA(path.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS,
+                                FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+    if (lock->handle_ == INVALID_HANDLE_VALUE) {
+      const DWORD code = GetLastError();
+      return code == ERROR_SHARING_VIOLATION || code == ERROR_ACCESS_DENIED
+                 ? busy
+                 : Status::error(StatusCode::IO_ERROR, "cannot open the store lock");
+    }
+#else
+    lock->handle_ = ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+    if (lock->handle_ < 0) return Status::error(StatusCode::IO_ERROR, "cannot open the store lock");
+    if (::flock(lock->handle_, LOCK_EX | LOCK_NB) != 0) return busy;
+#endif
+    *out = lock;
+    return Status::success();
+  }
+
+ private:
+#ifdef _WIN32
+  HANDLE handle_ = INVALID_HANDLE_VALUE;
+#else
+  int handle_ = -1;
+#endif
+};
 
 std::vector<std::uint8_t> frame_record(RecordType type,
                                        Sequence sequence,
@@ -286,6 +356,9 @@ Result<RecoveryPlan> decode_plan_record(const std::vector<std::uint8_t>& payload
   if (!reader.ok()) return reader.status();
   status = reader.require_end();
   if (!status.ok()) return status;
+  if (plan.compute_digest() != plan.plan_digest) {
+    return Status::error(StatusCode::CORRUPT, "plan record does not match its own digest");
+  }
   return plan;
 }
 
@@ -316,10 +389,16 @@ Result<std::unique_ptr<DurableStore>> DurableStore::open(const std::string& path
   store->snapshot_path_ = path + ".snapshot";
   store->limits_ = options.limits;
 
+  if (const Status locked = StoreLock::take(path + ".lock", &store->lock_); !locked.ok()) return locked;
   RecoveryReport& report = store->recovery_;
-  const bool journal_exists = std::filesystem::exists(target, ec);
-  const bool snapshot_exists = std::filesystem::exists(store->snapshot_path_, ec);
+  bool journal_exists = false;
+  bool snapshot_exists = false;
+  if (const Status looked = file_present(target, &journal_exists); !looked.ok()) return looked;
+  if (const Status looked = file_present(store->snapshot_path_, &snapshot_exists); !looked.ok()) return looked;
   report.fresh_store = !journal_exists && !snapshot_exists;
+  if (report.fresh_store && !options.create_if_missing) {
+    return Status::error(StatusCode::NOT_FOUND, "there is no store at this path");
+  }
 
   Sequence snapshot_sequence{};
   if (snapshot_exists) {
@@ -367,6 +446,7 @@ Result<std::unique_ptr<DurableStore>> DurableStore::open(const std::string& path
     if (!status.ok()) return status;
     ScanResult scan = scan_records(bytes, options.limits, snapshot_sequence.value);
     if (!scan.status.ok()) return scan.status;
+    store->journal_bytes_ = scan.good_bytes;
     for (DurableRecord& record : scan.records) {
       store->records_.push_back(std::move(record));
     }
@@ -439,15 +519,7 @@ Result<std::unique_ptr<DurableStore>> DurableStore::open(const std::string& path
                                                           : durable_boot.value());
 
   std::FILE* file = std::fopen(path.c_str(), "ab");
-  if (file == nullptr) {
-    if (!options.create_if_missing) {
-      return Status::error(StatusCode::IO_ERROR, "cannot open the journal for append");
-    }
-    file = std::fopen(path.c_str(), "wb");
-    if (file == nullptr) {
-      return Status::error(StatusCode::IO_ERROR, "cannot create the journal");
-    }
-  }
+  if (file == nullptr) return Status::error(StatusCode::IO_ERROR, "cannot open the journal for append");
   store->file_ = file;
 
   // Fence every recovered dynamic record and publish the new incarnation.
@@ -467,9 +539,15 @@ Result<std::unique_ptr<DurableStore>> DurableStore::open(const std::string& path
     fence.sequence = recovered_sequence;
     fence.reason = "process restart fenced a dynamic record recovered from sequence " +
                    std::to_string(recovered_sequence.value);
+    ++fenced;
+    // One fence for each record: it stays in the store and goes on fencing it.
+    if (std::any_of(store->fences_.begin(), store->fences_.end(), [&](const Fence& written) {
+          return written.sequence == fence.sequence && written.reason == fence.reason;
+        })) {
+      continue;
+    }
     Status status = store->record_fence(std::move(fence));
     if (!status.ok()) return status;
-    ++fenced;
   }
   report.fenced_dynamic_records = fenced;
   if (fenced > 0) {
@@ -505,6 +583,7 @@ Status DurableStore::append(RecordType type,
   if (!is_valid(type)) {
     return Status::error(StatusCode::INVALID_ARGUMENT, "record type is outside the domain");
   }
+  if (const Status readable = check_payload(type, payload); !readable.ok()) return readable;
   if (payload.size() > limits_.max_record_bytes) {
     return Status::error(StatusCode::EXHAUSTED, "record payload exceeds the configured bound");
   }
@@ -515,17 +594,32 @@ Status DurableStore::append(RecordType type,
   const std::vector<std::uint8_t> bytes = frame_record(type, sequence, epoch_, payload);
   std::FILE* file = static_cast<std::FILE*>(file_);
   if (file == nullptr) return Status::error(StatusCode::CLOSED, "store has no journal handle");
+  if (journal_bytes_ + bytes.size() > limits_.max_journal_bytes) {
+    // A longer journal would be refused when it is read again.
+    return Status::error(StatusCode::EXHAUSTED, "journal byte bound reached");
+  }
+  Status written = Status::success();
   if (std::fwrite(bytes.data(), 1, bytes.size(), file) != bytes.size()) {
-    return Status::error(StatusCode::IO_ERROR, "journal write failed");
+    written = Status::error(StatusCode::IO_ERROR, "journal write failed");
+  } else if (flush_now) {
+    written = flush_file(file);
   }
-  if (flush_now) {
-    const Status flushed = flush_file(file);
-    if (!flushed.ok()) return flushed;
+  if (!written.ok()) {
+    // Nothing of a refused record may stay, in the file or in its buffer: the next record
+    // gets the same sequence. When the rest cannot be cut off, the journal stays closed.
+    std::fclose(file);
+    file_ = nullptr;
+    std::error_code ec;
+    std::filesystem::resize_file(path_, journal_bytes_, ec);
+    if (!ec) file_ = std::fopen(path_.c_str(), "ab");
+    return written;
   }
+  journal_bytes_ += bytes.size();
   DurableRecord record;
   record.type = type;
   record.sequence = sequence;
   record.payload = payload;
+  record.epoch = epoch_;
   records_.push_back(std::move(record));
   last_sequence_ = sequence;
   if (out != nullptr) *out = sequence;
@@ -544,9 +638,12 @@ Status DurableStore::commit_snapshot() {
   if (closed_) return Status::error(StatusCode::CLOSED, "store is closed");
   std::vector<std::uint8_t> payload;
   for (const DurableRecord& record : records_) {
-    const std::vector<std::uint8_t> framed = frame_record(record.type, record.sequence, epoch_,
+    const std::vector<std::uint8_t> framed = frame_record(record.type, record.sequence, record.epoch,
                                                           record.payload);
     payload.insert(payload.end(), framed.begin(), framed.end());
+  }
+  if (kSnapshotHeaderSize + payload.size() > limits_.max_journal_bytes || payload.size() > UINT32_MAX) {
+    return Status::error(StatusCode::EXHAUSTED, "snapshot would exceed the byte bound of the store");
   }
   std::vector<std::uint8_t> bytes(kSnapshotHeaderSize + payload.size(), 0);
   std::uint8_t* header = bytes.data();
@@ -607,6 +704,14 @@ Status DurableStore::commit_snapshot() {
     std::filesystem::remove(temporary, ec);
     return Status::error(StatusCode::IO_ERROR, "transactional snapshot replacement failed");
   }
+  // The new name is durable once its directory is.
+  const std::filesystem::path parent = std::filesystem::path(snapshot_path_).parent_path();
+  const int directory = ::open(parent.empty() ? "." : parent.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if (directory >= 0) {
+    const int synced = ::fsync(directory);
+    ::close(directory);
+    if (synced != 0) return Status::error(StatusCode::IO_ERROR, "directory flush failed");
+  }
 #endif
   // Only after the snapshot is durably installed is the journal reset.
   std::FILE* file = static_cast<std::FILE*>(file_);
@@ -614,14 +719,12 @@ Status DurableStore::commit_snapshot() {
     std::fclose(file);
     file_ = nullptr;
   }
-  {
-    std::FILE* truncated = std::fopen(path_.c_str(), "wb");
-    if (truncated == nullptr) {
-      return Status::error(StatusCode::IO_ERROR, "cannot reset the journal after the snapshot");
-    }
-    Status status = flush_file(truncated);
+  // The snapshot is in force and covers every record of the journal. A journal that cannot be
+  // reset now does no harm: what it holds is skipped, and appending goes on behind it.
+  if (std::FILE* truncated = std::fopen(path_.c_str(), "wb"); truncated != nullptr) {
+    journal_bytes_ = 0;
+    (void)flush_file(truncated);
     std::fclose(truncated);
-    if (!status.ok()) return status;
   }
   std::FILE* reopened = std::fopen(path_.c_str(), "ab");
   if (reopened == nullptr) {

@@ -47,6 +47,8 @@ struct DurableRecord {
   RecordType type = RecordType::BOOT;
   Sequence sequence{};
   std::vector<std::uint8_t> payload;
+  /// Coordinator epoch the record was written under.
+  Epoch epoch{};
 };
 
 struct StoreLimits {
@@ -136,6 +138,9 @@ class DurableStore {
   RecoveryReport recovery_{};
   bool closed_ = false;
   void* file_ = nullptr;  // opaque OS handle
+  /// Held for as long as the store is open: one incarnation at a time.
+  std::shared_ptr<void> lock_;
+  std::uint64_t journal_bytes_ = 0;  // end of the last complete record
 };
 
 /// Encodes/decodes a fence payload (canonical, versioned).

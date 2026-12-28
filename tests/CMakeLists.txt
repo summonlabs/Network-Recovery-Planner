@@ -32,3 +32,17 @@ if(NRP_BUILD_TOOLS)
     NRP_SERVER_EXE="$<TARGET_FILE:nrp-server>")
   add_dependencies(nrp_test_multiprocess nrp-server)
 endif()
+
+# One case for each promise that was once broken, an executable for each subject.
+foreach(subject model planner validate store protocol service tools)
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/contract/test_contract_${subject}.cpp")
+    set(target "test_contract_${subject}")
+    nrp_add_suite(${target} contract/test_contract_${subject}.cpp)
+    if(NRP_BUILD_TOOLS)
+      add_dependencies(${target} nrp-cli nrp-server)
+      target_compile_definitions(${target} PRIVATE
+        NRP_CLI_EXE="$<TARGET_FILE:nrp-cli>"
+        NRP_SERVER_EXE="$<TARGET_FILE:nrp-server>")
+    endif()
+  endif()
+endforeach()

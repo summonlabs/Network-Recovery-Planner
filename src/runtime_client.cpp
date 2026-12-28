@@ -93,31 +93,31 @@ Status PlanningClient::send_request(FrameType type, const std::vector<std::uint8
 Status PlanningClient::read_response(FrameType expected, std::vector<std::uint8_t>* payload) {
   std::vector<std::uint8_t> raw;
   Status status = read_frame_bytes(&raw);
-  if (!status.ok()) return status;
+  if (!status.ok()) return abandon(status);
   Frame frame;
   std::size_t consumed = 0;
   status = decode_frame(raw.data(), raw.size(), limits_, &frame, &consumed);
-  if (!status.ok()) return status;
+  if (!status.ok()) return abandon(status);
   if (SessionId::from_value(frame.header.session_id) != session_ ||
       Epoch::from_value(frame.header.epoch) != epoch_ ||
       BootId::from_value(frame.header.boot) != boot_) {
-    return Status::error(StatusCode::STATE_MISMATCH,
-                         "response frame carries a different session authority");
+    return abandon(Status::error(StatusCode::STATE_MISMATCH,
+                                 "response frame carries a different session authority"));
   }
   if (Sequence{frame.header.sequence} <= server_sequence_) {
-    return Status::error(StatusCode::STATE_MISMATCH, "response sequence is not strictly increasing");
+    return abandon(Status::error(StatusCode::STATE_MISMATCH, "response sequence is not strictly increasing"));
   }
   server_sequence_ = Sequence{frame.header.sequence};
   const FrameType type = static_cast<FrameType>(frame.header.type);
   if (type == FrameType::ERROR_FRAME) {
     const Result<ErrorPayload> error = decode_error_payload(frame.payload);
-    if (!error.ok()) return error.status();
+    if (!error.ok()) return abandon(error.status());
     return Status::error(StatusCode::STATE_MISMATCH,
                          std::string("server error ") + to_string(error.value().code) + " (" +
                              to_string(error.value().reason) + "): " + error.value().text);
   }
   if (type != expected) {
-    return Status::error(StatusCode::PROTOCOL_ERROR, "unexpected response frame type");
+    return abandon(Status::error(StatusCode::PROTOCOL_ERROR, "unexpected response frame type"));
   }
   *payload = std::move(frame.payload);
   return Status::success();
@@ -129,7 +129,12 @@ Result<PlanningResult> PlanningClient::plan(const PlanRequest& request) {
   std::vector<std::uint8_t> payload;
   status = read_response(FrameType::PLAN_RESPONSE, &payload);
   if (!status.ok()) return status;
-  return decode_plan_response_payload(payload, limits_);
+  Result<PlanningResult> result = decode_plan_response_payload(payload, limits_);
+  if (!result.ok()) return abandon(result.status());
+  if (result.value().request != request.id || result.value().attempt != request.attempt) {
+    return abandon(Status::error(StatusCode::STATE_MISMATCH, "response answers another request"));
+  }
+  return result;
 }
 
 Result<ValidationReport> PlanningClient::validate(const PlanRequest& request,
@@ -140,7 +145,19 @@ Result<ValidationReport> PlanningClient::validate(const PlanRequest& request,
   std::vector<std::uint8_t> payload;
   status = read_response(FrameType::VALIDATE_RESPONSE, &payload);
   if (!status.ok()) return status;
-  return decode_validate_response_payload(payload);
+  Result<ValidationReport> report = decode_validate_response_payload(payload);
+  if (!report.ok()) return abandon(report.status());
+  if (report.value().stated_plan_digest != plan.plan_digest) {
+    return abandon(Status::error(StatusCode::STATE_MISMATCH, "response validates another plan"));
+  }
+  return report;
+}
+
+Status PlanningClient::abandon(Status reason) {
+  closed_ = true;
+  socket_.shutdown_both();
+  socket_.close();
+  return reason;
 }
 
 Status PlanningClient::ping() {

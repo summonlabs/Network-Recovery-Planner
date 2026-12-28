@@ -57,6 +57,9 @@ std::uint64_t read_u64(const std::uint8_t* data) {
   return value;
 }
 
+/// Findings of one validation response.
+constexpr std::uint32_t kMaxReportedFindings = 512;
+
 void encode_digest(CanonicalWriter& writer, const Digest& digest) {
   writer.u64(digest.hi);
   writer.u64(digest.lo);
@@ -100,7 +103,7 @@ Status decode_certificate(CanonicalReader& reader,
   certificate.nodes_expanded = reader.u64();
   certificate.nodes_generated = reader.u64();
   certificate.reachable_states = reader.u64();
-  const std::uint32_t cycle_count = reader.bounded_count(limits.max_actions, "proof cycle");
+  const std::uint32_t cycle_count = reader.bounded_count(limits.max_actions + 1, "proof cycle");
   if (!reader.ok()) return reader.status();
   certificate.cycle.reserve(cycle_count);
   for (std::uint32_t index = 0; index < cycle_count; ++index) {
@@ -535,8 +538,16 @@ std::vector<std::uint8_t> encode_validate_response_payload(const ValidationRepor
   report.recomputed_objective.encode(writer);
   encode_digest(writer, report.stated_plan_digest);
   encode_digest(writer, report.recomputed_plan_digest);
-  writer.u32(static_cast<std::uint32_t>(report.findings.size()));
-  for (const ValidationFinding& finding : report.findings) {
+  // The reader takes this many. The report stays invalid, and says that it is not complete.
+  std::vector<ValidationFinding> findings = report.findings;
+  if (findings.size() > kMaxReportedFindings) {
+    findings.resize(kMaxReportedFindings);
+    findings.back() = ValidationFinding{};
+    findings.back().code = ReasonCode::REQUEST_UNSUPPORTED_PROBLEM;
+    findings.back().text = "further findings are not listed";
+  }
+  writer.u32(static_cast<std::uint32_t>(findings.size()));
+  for (const ValidationFinding& finding : findings) {
     writer.u8(static_cast<std::uint8_t>(finding.code));
     writer.u32(finding.step_index);
     writer.u8(static_cast<std::uint8_t>(finding.subject.kind));
@@ -557,7 +568,7 @@ Result<ValidationReport> decode_validate_response_payload(const std::vector<std:
   }
   report.stated_plan_digest = decode_digest(reader);
   report.recomputed_plan_digest = decode_digest(reader);
-  const std::uint32_t finding_count = reader.bounded_count(512, "validation findings");
+  const std::uint32_t finding_count = reader.bounded_count(kMaxReportedFindings, "validation findings");
   if (!reader.ok()) return reader.status();
   report.findings.reserve(finding_count);
   for (std::uint32_t index = 0; index < finding_count; ++index) {

@@ -209,8 +209,9 @@ because every action is bounded by `max_occurrences`, so:
 
 * frontier empty inside the budget means an **exhaustive proof**
   (`EXHAUSTIVE_SEARCH`);
-* a dependency cycle gives a **structural proof** (`DEPENDENCY_CYCLE`, re-derived
-  by `validate_certificate`);
+* a dependency cycle that keeps a goal out of reach gives a **structural proof**
+  (`DEPENDENCY_CYCLE`, re-derived by `validate_certificate`); one that blocks only
+  actions no goal needs proves nothing;
 * a structural upper bound below a goal value gives a **bound proof**
   (`GOAL_UPPER_BOUND`, re-derived by `validate_certificate`);
 * a budget reached first gives `INDETERMINATE_SEARCH_LIMIT`, never a proof.

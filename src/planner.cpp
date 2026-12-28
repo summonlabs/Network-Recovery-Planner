@@ -10,6 +10,7 @@
 #include "nrp/planner.hpp"
 
 #include <algorithm>
+#include <cstring>
 #include <deque>
 #include <map>
 #include <set>
@@ -196,6 +197,9 @@ class Reconciler {
       }
       return;  // superseded observation
     }
+    if (resolution.state == SubjectState::CONFLICT && fact.sequence <= resolution.sequence) {
+      return;  // only a newer observation settles a contradiction
+    }
     resolution.state = SubjectState::RESOLVED;
     resolution.value = fact.value;
     resolution.generation = fact.generation;
@@ -283,6 +287,7 @@ FabricState materialise_state(const FabricDefinition& definition,
   state.link_known.assign(definition.links.size(), 0);
   state.resource_known.assign(definition.resources.size(), 0);
   state.service_known.assign(definition.services.size(), 0);
+  state.restored_known.assign(definition.resources.size(), 0);
   for (std::size_t index = 0; index < definition.resources.size(); ++index) {
     state.resource_available[index] = definition.resources[index].capacity;
   }
@@ -310,7 +315,7 @@ FabricState materialise_state(const FabricDefinition& definition,
         break;
       case EvidenceKind::RESOURCE_RESTORED:
         state.resource_restored[index] = static_cast<std::uint8_t>(resolution.value != 0 ? 1 : 0);
-        state.resource_known[index] = 1;
+        state.restored_known[index] = 1;
         break;
       case EvidenceKind::COUNT:
         break;
@@ -389,21 +394,22 @@ std::uint64_t incompleteness(const FabricDefinition& definition, const FabricSta
   return total;
 }
 
-std::uint64_t floor_gap(const FabricDefinition& definition, const FabricState& state) {
-  std::uint64_t total = 0;
+/// Shortfall of one service below its floor. An unknown reachability counts as none at all.
+std::uint32_t floor_shortfall(const ServiceSpec& service, const FabricState& state, std::size_t index) {
+  if (state.service_known[index] == 0) return service.required_reachable;
+  return state.service_reachable[index] < service.required_reachable
+             ? service.required_reachable - state.service_reachable[index]
+             : 0;
+}
+
+/// Whether the step takes any service further below its floor. What another service gains
+/// does not make up for it.
+bool deepens_a_floor(const FabricDefinition& definition, const FabricState& before, const FabricState& after) {
   for (std::size_t index = 0; index < definition.services.size(); ++index) {
     const ServiceSpec& service = definition.services[index];
-    if (service.required_reachable == 0) continue;
-    if (state.service_known[index] == 0) {
-      total += service.required_reachable;
-      continue;
-    }
-    if (state.service_reachable[index] < service.required_reachable) {
-      total += static_cast<std::uint64_t>(service.required_reachable -
-                                          state.service_reachable[index]);
-    }
+    if (floor_shortfall(service, after, index) > floor_shortfall(service, before, index)) return true;
   }
-  return total;
+  return false;
 }
 
 // ---------------------------------------------------------------------------
@@ -415,6 +421,7 @@ struct Transition {
   bool blocked_by_unknown = false;
   bool blocked_by_policy = false;
   bool blocked_by_safety = false;
+  bool accounting_overflow = false;
   ReasonCode reason = ReasonCode::NONE;
   Subject blocking_subject{};
   FabricState state;
@@ -512,6 +519,13 @@ class Search {
            action_index < static_cast<std::uint32_t>(definition_.actions.size());
            ++action_index) {
         Transition transition = apply(current, action_index);
+        if (transition.accounting_overflow) {
+          // The step was not refused by a rule, it cannot be counted: nothing is proven.
+          outcome_.accounting_overflow = true;
+          outcome_.budget_exhausted = true;
+          outcome_.limit_reason = ReasonCode::SEARCH_BUDGET_EXHAUSTED;
+          return finalise();
+        }
         if (!transition.admissible) {
           if (transition.blocked_by_unknown) {
             ++outcome_.nodes_pruned_by_unknown;
@@ -680,7 +694,7 @@ class Search {
           if (state.node_known[index] == 0 || state.node_operational[index] == 0) return false;
           break;
         case GoalKind::RESOURCE_RESTORED:
-          if (state.resource_known[index] == 0 || state.resource_restored[index] == 0) return false;
+          if (state.restored_known[index] == 0 || state.resource_restored[index] == 0) return false;
           break;
         case GoalKind::SERVICE_REACHABLE_AT_LEAST:
           if (state.service_known[index] == 0) return false;
@@ -808,13 +822,18 @@ class Search {
       const std::uint32_t resource_index = resource_indices[index];
       const ResourceSpec& resource = definition_.resources[resource_index];
       const ResourceUse& use = action.resource_uses[index];
+      // An action may list a resource more than once. The uses are sorted by resource.
+      std::uint64_t units = use.units;
+      for (std::size_t other = index; other > 0 && resource_indices[other - 1] == resource_index; --other) {
+        units += action.resource_uses[other - 1].units;
+      }
       if (resource.kind == ResourceKind::CONSUMABLE) {
         if (next.resource_known[resource_index] == 0) {
           transition.blocked_by_unknown = true;
           transition.blocking_subject = subject_of(resource.id);
           return transition;
         }
-        if (next.resource_available[resource_index] < use.units) {
+        if (next.resource_available[resource_index] < units) {
           transition.reason = ReasonCode::VALIDATION_RESOURCE_VIOLATION;
           return transition;
         }
@@ -823,14 +842,13 @@ class Search {
         for (const ResourceHold& hold : current.holds) {
           if (hold.resource_index == resource_index) held += hold.units;
         }
-        if (held + use.units > resource.capacity) {
+        if (held + units > resource.capacity) {
           transition.reason = ReasonCode::VALIDATION_RESOURCE_VIOLATION;
           return transition;
         }
       }
     }
 
-    const std::uint64_t floor_gap_before = floor_gap(definition_, current.state);
     const std::uint64_t incompleteness_before = current.incompleteness_now;
 
     for (const Effect& effect : action.effects) {
@@ -880,7 +898,7 @@ class Search {
         }
         case EffectKind::MARK_RESOURCE_RESTORED:
           next.resource_restored[index] = 1;
-          next.resource_known[index] = 1;
+          next.restored_known[index] = 1;
           break;
         case EffectKind::SET_RESOURCE_AVAILABLE:
           if (static_cast<std::uint64_t>(effect.value) >
@@ -900,11 +918,16 @@ class Search {
     for (std::size_t index = 0; index < action.resource_uses.size(); ++index) {
       const std::uint32_t resource_index = resource_indices[index];
       if (definition_.resources[resource_index].kind == ResourceKind::CONSUMABLE) {
+        if (next.resource_available[resource_index] < action.resource_uses[index].units) {
+          // An effect of this very action left less than it uses.
+          transition.reason = ReasonCode::VALIDATION_RESOURCE_VIOLATION;
+          return transition;
+        }
         next.resource_available[resource_index] -= action.resource_uses[index].units;
       }
     }
 
-    if (floor_gap(definition_, next) > floor_gap_before) {
+    if (deepens_a_floor(definition_, current.state, next)) {
       transition.blocked_by_safety = true;
       transition.reason = ReasonCode::VALIDATION_SAFETY_VIOLATION;
       return transition;
@@ -947,6 +970,7 @@ class Search {
     next.action_occurrences[action_index] = executed + 1;
     std::uint64_t tick = 0;
     if (add_overflow(next.tick, action.duration_ticks, &tick)) {
+      transition.accounting_overflow = true;
       transition.reason = ReasonCode::REQUEST_UNSUPPORTED_PROBLEM;
       return transition;
     }
@@ -980,7 +1004,14 @@ class Search {
   // A deque is used deliberately: references to already expanded nodes must stay
   // valid while the arena grows during expansion of the current node.
   std::deque<Node> arena_;
-  std::map<std::vector<std::uint8_t>, std::uint64_t> visited_;
+  /// Any strict order serves: the keys are looked up, never walked.
+  struct KeyLess {
+    bool operator()(const std::vector<std::uint8_t>& a, const std::vector<std::uint8_t>& b) const {
+      if (a.size() != b.size()) return a.size() < b.size();
+      return std::memcmp(a.data(), b.data(), a.size()) < 0;
+    }
+  };
+  std::map<std::vector<std::uint8_t>, std::uint64_t, KeyLess> visited_;
   struct FrontierLess {
     const Search* search = nullptr;
     bool operator()(std::uint64_t a, std::uint64_t b) const {
@@ -1051,12 +1082,77 @@ bool find_dependency_cycle(const FabricDefinition& definition,
   return false;
 }
 
+/// Actions that can execute at all: every predecessor can. What lies on a dependency cycle or
+/// behind one cannot.
+std::vector<std::uint8_t> executable_actions(const FabricDefinition& definition, const Indexer& indexer) {
+  std::vector<std::uint8_t> executable(definition.actions.size(), 0);
+  for (bool changed = true; changed;) {
+    changed = false;
+    for (std::size_t index = 0; index < definition.actions.size(); ++index) {
+      if (executable[index] != 0) continue;
+      const std::vector<ActionDependency>& needs = definition.actions[index].dependencies;
+      if (std::all_of(needs.begin(), needs.end(), [&](const ActionDependency& need) {
+            const std::size_t predecessor = indexer.action(need.predecessor);
+            return predecessor != kNpos && executable[predecessor] != 0;
+          })) {
+        executable[index] = 1;
+        changed = true;
+      }
+    }
+  }
+  return executable;
+}
+
+/// Everything a step or a goal of the definition depends on.
+std::set<EvidenceKey> referenced_evidence(const FabricDefinition& definition, const Indexer& indexer) {
+  std::set<EvidenceKey> referenced;
+  for (const ActionSpec& action : definition.actions) {
+    for (const Precondition& precondition : action.preconditions) {
+      const EvidenceKind kind = evidence_kind_for_precondition(precondition.kind);
+      if (kind != EvidenceKind::COUNT) referenced.insert(EvidenceKey{kind, precondition.subject});
+    }
+    for (const ResourceUse& use : action.resource_uses) {
+      const std::size_t index = indexer.resource(use.resource);
+      if (index != kNpos && definition.resources[index].kind == ResourceKind::CONSUMABLE) {
+        referenced.insert(EvidenceKey{EvidenceKind::RESOURCE_AVAILABLE_UNITS, subject_of(use.resource)});
+      }
+    }
+    for (const Effect& effect : action.effects) {
+      const std::size_t index = indexer.subject_index(effect.subject);
+      if (effect.kind == EffectKind::SERVICE_REACHABLE_DELTA && index != kNpos &&
+          definition.services[index].required_reachable > 0) {
+        referenced.insert(EvidenceKey{EvidenceKind::SERVICE_REACHABLE_ENDPOINTS, effect.subject});
+      }
+    }
+  }
+  for (const GoalSpec& goal : definition.goals) {
+    switch (goal.kind) {
+      case GoalKind::SERVICE_REACHABLE_AT_LEAST:
+        referenced.insert(EvidenceKey{EvidenceKind::SERVICE_REACHABLE_ENDPOINTS, goal.subject});
+        break;
+      case GoalKind::LINK_OPERATIONAL:
+        referenced.insert(EvidenceKey{EvidenceKind::LINK_OPERATIONAL, goal.subject});
+        break;
+      case GoalKind::NODE_OPERATIONAL:
+        referenced.insert(EvidenceKey{EvidenceKind::NODE_OPERATIONAL, goal.subject});
+        break;
+      case GoalKind::RESOURCE_RESTORED:
+        referenced.insert(EvidenceKey{EvidenceKind::RESOURCE_RESTORED, goal.subject});
+        break;
+      case GoalKind::COUNT:
+        break;
+    }
+  }
+  return referenced;
+}
+
 /// Structural upper bound on the value a goal subject can ever reach. Only used
 /// to prove infeasibility when the bound is provably below the goal.
 bool goal_upper_bound(const FabricDefinition& definition,
                       const Indexer& indexer,
                       const FabricState& initial,
                       const GoalSpec& goal,
+                      const std::vector<std::uint8_t>& usable,
                       std::uint64_t* bound) {
   const std::size_t subject = indexer.subject_index(goal.subject);
   if (subject == kNpos) return false;
@@ -1064,8 +1160,11 @@ bool goal_upper_bound(const FabricDefinition& definition,
     case GoalKind::LINK_OPERATIONAL:
     case GoalKind::NODE_OPERATIONAL:
     case GoalKind::RESOURCE_RESTORED: {
+      if (goal.value != 1) return false;  // the goal is met by "operational", not by a number
       bool writer = false;
-      for (const ActionSpec& action : definition.actions) {
+      for (std::size_t action_index = 0; action_index < definition.actions.size(); ++action_index) {
+        if (usable[action_index] == 0) continue;
+        const ActionSpec& action = definition.actions[action_index];
         for (const Effect& effect : action.effects) {
           if (effect.subject != goal.subject) continue;
           if (goal.kind == GoalKind::LINK_OPERATIONAL &&
@@ -1093,7 +1192,7 @@ bool goal_upper_bound(const FabricDefinition& definition,
           *bound = initial.node_operational[subject];
           return true;
         default:
-          if (initial.resource_known[subject] == 0) return false;
+          if (initial.restored_known[subject] == 0) return false;
           *bound = initial.resource_restored[subject];
           return true;
       }
@@ -1104,7 +1203,9 @@ bool goal_upper_bound(const FabricDefinition& definition,
                                ? initial.service_reachable[subject]
                                : service.max_reachable;
       std::uint64_t delta_total = 0;
-      for (const ActionSpec& action : definition.actions) {
+      for (std::size_t action_index = 0; action_index < definition.actions.size(); ++action_index) {
+        if (usable[action_index] == 0) continue;
+        const ActionSpec& action = definition.actions[action_index];
         std::uint64_t action_positive = 0;
         for (const Effect& effect : action.effects) {
           if (effect.subject != goal.subject) continue;
@@ -1323,6 +1424,15 @@ PlanningResult Planner::plan(const PlanRequest& request) const {
               "a fence from another boot incarnation of the same epoch revokes this request");
       return conclude(PlanDecision::REJECTED_FENCED);
     }
+    if (fence.epoch == normalised.coordinator_epoch) {
+      const AuthorityBinding* binding = normalised.authority.find(fence.domain);
+      if (binding != nullptr && binding->granted < fence.minimum_generation) {
+        log.add(ReasonCode::REQUEST_FENCED_BY_EPOCH,
+                std::string("a fence revokes every generation of ") + to_string(fence.domain) +
+                    " before the one it names");
+        return conclude(PlanDecision::REJECTED_FENCED);
+      }
+    }
   }
   if (normalised.policy.require_current_authority) {
     const std::vector<AuthorityDomain> domains = required_domains(definition, normalised.evidence);
@@ -1357,58 +1467,64 @@ PlanningResult Planner::plan(const PlanRequest& request) const {
   const ResolutionTable& table = reconciler.table();
   const FabricState initial = materialise_state(definition, indexer, table);
 
-  // Subjects a step or a goal actually depends on. A subject that no step and no
-  // goal reads cannot turn a proof of infeasibility into an indeterminate answer.
-  std::set<Subject> referenced;
-  for (const ActionSpec& action : definition.actions) {
-    for (const Precondition& precondition : action.preconditions) {
-      referenced.insert(precondition.subject);
-    }
-  }
-  for (const GoalSpec& goal : definition.goals) {
-    referenced.insert(goal.subject);
-  }
+  // Every subject a step or goal depends on, with the evidence kind it needs. One that is not
+  // established blocks a step, so without it nothing can be called infeasible.
   std::set<Subject> unresolved_referenced;
-  for (const auto& entry : table) {
-    if (entry.second.state == SubjectState::RESOLVED) continue;
-    if (referenced.count(entry.second.subject) != 0) {
-      unresolved_referenced.insert(entry.second.subject);
-      Explanation explanation;
-      explanation.code = reason_for(entry.second.state);
-      explanation.subject = entry.second.subject;
-      explanation.text = std::string(to_string(entry.second.state)) + " evidence for " +
-                         describe(entry.second.subject);
-      log.add(explanation);
-    }
-  }
-  for (const Subject& subject : referenced) {
-    const std::size_t index = indexer.subject_index(subject);
-    if (index == kNpos) continue;
-    bool established = true;
-    switch (subject.kind) {
-      case SubjectKind::LINK: established = initial.link_known[index] != 0; break;
-      case SubjectKind::NODE: established = initial.node_known[index] != 0; break;
-      case SubjectKind::SERVICE: established = initial.service_known[index] != 0; break;
-      case SubjectKind::RESOURCE: established = initial.resource_known[index] != 0; break;
-      default: break;
-    }
-    if (!established) {
-      unresolved_referenced.insert(subject);
-      log.add(ReasonCode::EVIDENCE_SUBJECT_MISSING, subject, 0, 0,
+  for (const EvidenceKey& key : referenced_evidence(definition, indexer)) {
+    const auto entry = table.find(key);
+    if (entry != table.end() && entry->second.state == SubjectState::RESOLVED) continue;
+    unresolved_referenced.insert(key.subject);
+    if (entry == table.end()) {
+      log.add(ReasonCode::EVIDENCE_SUBJECT_MISSING, key.subject, 0, 0,
               "no evidence establishes this subject at the granted generation");
+      continue;
     }
+    Explanation explanation;
+    explanation.code = reason_for(entry->second.state);
+    explanation.subject = key.subject;
+    explanation.text = std::string(to_string(entry->second.state)) + " evidence for " + describe(key.subject);
+    log.add(explanation);
   }
   result.unresolved_subjects.assign(unresolved_referenced.begin(), unresolved_referenced.end());
 
   // Static proofs. A dependency cycle rules out every execution order, and a
   // structural upper bound below a goal value rules the goal out entirely.
+  const auto incomplete_evidence = [&]() {
+    log.add(ReasonCode::EVIDENCE_SUBJECT_MISSING,
+            "a goal is out of reach but evidence does not establish every subject a step or "
+            "goal depends on, so infeasibility cannot be claimed");
+    return conclude(PlanDecision::INDETERMINATE_INCOMPLETE_EVIDENCE);
+  };
+
+  // A cycle keeps its actions, and everything behind them, from ever executing. It proves
+  // infeasibility when a goal is out of reach of all the others. A request without a goal has
+  // nothing but its actions, and is judged by the cycle alone.
   std::vector<ActionId> cycle;
-  if (find_dependency_cycle(definition, indexer, &cycle)) {
+  const GoalSpec* cut_off = nullptr;
+  std::uint64_t cut_off_bound = 0;
+  const bool cyclic = find_dependency_cycle(definition, indexer, &cycle);
+  if (cyclic) {
+    const std::vector<std::uint8_t> executable = executable_actions(definition, indexer);
+    for (const GoalSpec& goal : definition.goals) {
+      if (goal_upper_bound(definition, indexer, initial, goal, executable, &cut_off_bound) &&
+          cut_off_bound < goal.value) {
+        cut_off = &goal;
+        break;
+      }
+    }
+  }
+  if (cut_off != nullptr || (cyclic && definition.goals.empty())) {
+    if (!unresolved_referenced.empty()) return incomplete_evidence();
     InfeasibilityCertificate certificate;
     certificate.kind = ProofKind::DEPENDENCY_CYCLE;
     certificate.request_digest = result.request_digest;
     certificate.policy_digest = normalised.policy.digest();
     certificate.cycle = cycle;
+    if (cut_off != nullptr) {
+      certificate.unreachable_subject = cut_off->subject;
+      certificate.unreachable_value = cut_off_bound;
+      certificate.required_value = cut_off->value;
+    }
     certificate.assumptions.push_back("action dependencies are unconditional");
     certificate.assumptions.push_back("every action executes at most max_occurrences times");
     certificate.assumptions.push_back(
@@ -1421,10 +1537,12 @@ PlanningResult Planner::plan(const PlanRequest& request) const {
     result.certificate = std::move(certificate);
     return conclude(PlanDecision::PROVEN_INFEASIBLE);
   }
+  const std::vector<std::uint8_t> every_action(definition.actions.size(), 1);
   for (const GoalSpec& goal : definition.goals) {
     std::uint64_t bound = 0;
-    if (!goal_upper_bound(definition, indexer, initial, goal, &bound)) continue;
+    if (!goal_upper_bound(definition, indexer, initial, goal, every_action, &bound)) continue;
     if (bound >= goal.value) continue;
+    if (!unresolved_referenced.empty()) return incomplete_evidence();
     InfeasibilityCertificate certificate;
     certificate.kind = ProofKind::GOAL_UPPER_BOUND;
     certificate.request_digest = result.request_digest;

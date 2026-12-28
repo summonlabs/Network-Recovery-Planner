@@ -4,8 +4,10 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstring>
 #include <mutex>
+#include <system_error>
 #include <thread>
 #include <vector>
 
@@ -29,6 +31,9 @@ constexpr NativeSocket kInvalidSocket = INVALID_SOCKET;
 using NativeSocket = int;
 constexpr NativeSocket kInvalidSocket = -1;
 #endif
+
+/// Connections that may be open beyond the session bound, waiting for their handshake.
+constexpr std::size_t kMaxPendingHandshakes = 64;
 
 struct ErrorMapping {
   ErrorCode code = ErrorCode::DECODE_REJECTED;
@@ -91,7 +96,11 @@ struct PlanningServer::Impl {
   std::thread accept_thread;
   std::mutex connections_mutex;
   std::vector<std::shared_ptr<transport::Socket>> connections;
-  std::vector<std::thread> connection_threads;
+  struct Connection {
+    std::thread thread;
+    std::shared_ptr<std::atomic<bool>> done;
+  };
+  std::vector<Connection> connection_threads;  // only the accept thread, then shutdown()
 
   std::unique_ptr<SessionRegistry> sessions;
 
@@ -140,23 +149,37 @@ void PlanningServer::Impl::accept_loop() {
   const NativeSocket listener_handle = static_cast<NativeSocket>(listener.native_handle());
   while (!stopping.load()) {
     sockaddr_storage address{};
-    int length = static_cast<int>(sizeof(address));
+    socklen_t length = static_cast<socklen_t>(sizeof(address));
     const NativeSocket handle =
         ::accept(listener_handle, reinterpret_cast<sockaddr*>(&address), &length);
     if (handle == kInvalidSocket) {
       if (stopping.load()) break;
-      continue;  // the listener is still valid; accept blocks again
+      // The listener is still valid. A shortage of handles passes; asking again at once would
+      // only burn a processor until it does.
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      continue;
     }
     std::shared_ptr<transport::Socket> socket =
         std::make_shared<transport::Socket>(std::move(transport::Socket::adopt(
             static_cast<std::uintptr_t>(handle)).value()));
+    // Threads of connections that ended are done with; nobody else joins them before shutdown.
+    for (auto it = connection_threads.begin(); it != connection_threads.end();) {
+      if (it->done->load()) {
+        it->thread.join();
+        it = connection_threads.erase(it);
+      } else {
+        ++it;
+      }
+    }
     {
       std::lock_guard<std::mutex> guard(connections_mutex);
       if (stopping.load()) {
         socket->close();
         break;
       }
-      if (sessions->size() >= config.max_sessions) {
+      // Every connection costs a thread, also one that never says HELLO. A full session table
+      // is answered at the handshake.
+      if (connections.size() >= static_cast<std::size_t>(config.max_sessions) + kMaxPendingHandshakes) {
         connections_rejected.fetch_add(1);
         (void)send_error(*socket, SessionId{}, Sequence{1}, ErrorCode::SESSION_LIMIT,
                          ReasonCode::SESSION_LIMIT_REACHED, "session limit reached");
@@ -167,7 +190,19 @@ void PlanningServer::Impl::accept_loop() {
     }
     connections_accepted.fetch_add(1);
     // Threads are joined at shutdown; the socket list is bounded by max_sessions.
-    connection_threads.emplace_back([this, socket] { serve(socket); });
+    const auto done = std::make_shared<std::atomic<bool>>(false);
+    try {
+      connection_threads.push_back(Connection{std::thread([this, socket, done] {
+                                                serve(socket);
+                                                done->store(true);
+                                              }),
+                                              done});
+    } catch (const std::system_error&) {
+      // No thread to be had: this connection is refused, the server goes on.
+      std::lock_guard<std::mutex> guard(connections_mutex);
+      socket->close();
+      connections.erase(std::remove(connections.begin(), connections.end(), socket), connections.end());
+    }
   }
 }
 
@@ -181,6 +216,7 @@ void PlanningServer::Impl::serve(const std::shared_ptr<transport::Socket>& socke
   Sequence server_sequence{};
   bool handshake_complete = false;
   bool sticky = false;
+  bool peer_gone = false;
 
   while (!stopping.load() && !sticky) {
     // Read until at least one whole frame is buffered.
@@ -214,8 +250,8 @@ void PlanningServer::Impl::serve(const std::shared_ptr<transport::Socket>& socke
       if (!need_more) break;
       const Result<std::size_t> read = socket->recv_some(chunk.data(), chunk.size());
       if (!read.ok() || read.value() == 0) {
-        // Peer closed or the socket was shut down for stopping: end the session.
         sticky = true;
+        peer_gone = true;
         break;
       }
       buffer.insert(buffer.end(), chunk.begin(),
@@ -371,10 +407,21 @@ void PlanningServer::Impl::serve(const std::shared_ptr<transport::Socket>& socke
   }
 
   if (handshake_complete) (void)sessions->release(session);
-  socket->shutdown_both();
-  socket->close();
+  if (!peer_gone) {
+    // Closing with unread bytes would reset the connection and take the last answer back. So
+    // the peer hears that it was the last, and what it still sends is read and dropped.
+    (void)socket->shutdown_send();
+    for (std::size_t dropped = 0; dropped <= limits.max_payload_bytes && !stopping.load();) {
+      const Result<std::size_t> read = socket->recv_some(chunk.data(), chunk.size());
+      if (!read.ok() || read.value() == 0) break;
+      dropped += read.value();
+    }
+  }
   {
+    // shutdown() reaches for the same handle under this lock.
     std::lock_guard<std::mutex> guard(connections_mutex);
+    socket->shutdown_both();
+    socket->close();
     connections.erase(std::remove(connections.begin(), connections.end(), socket),
                       connections.end());
   }
@@ -425,7 +472,7 @@ Result<std::unique_ptr<PlanningServer>> PlanningServer::start(
     return Status::error(StatusCode::IO_ERROR, "listen failed");
   }
   sockaddr_in bound{};
-  int bound_length = static_cast<int>(sizeof(bound));
+  socklen_t bound_length = static_cast<socklen_t>(sizeof(bound));
   if (::getsockname(handle, reinterpret_cast<sockaddr*>(&bound), &bound_length) == 0) {
     impl.port = ntohs(bound.sin_port);
   }
@@ -455,8 +502,8 @@ Status PlanningServer::shutdown() {
     }
   }
   if (impl.accept_thread.joinable()) impl.accept_thread.join();
-  for (std::thread& thread : impl.connection_threads) {
-    if (thread.joinable()) thread.join();
+  for (Impl::Connection& connection : impl.connection_threads) {
+    if (connection.thread.joinable()) connection.thread.join();
   }
   impl.connection_threads.clear();
   {

@@ -141,7 +141,6 @@ NRP_TEST(protocol, invalid_headers_are_refused) {
 }
 
 NRP_TEST(protocol, payload_codecs_are_total) {
-  ProtocolLimits limits;
   // Each payload is decoded with its own decoder: the frame type tag is what
   // selects a codec, so cross-decoding is not a meaningful attack surface.
   const std::vector<std::uint8_t> hello = encode_hello(7, 1);

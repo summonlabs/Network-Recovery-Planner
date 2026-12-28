@@ -26,6 +26,7 @@ struct RefState {
   std::vector<std::uint8_t> link_known;
   std::vector<std::uint8_t> resource_known;
   std::vector<std::uint8_t> service_known;
+  std::vector<std::uint8_t> restored_known;
   std::vector<std::uint32_t> available;
   std::vector<std::uint32_t> reachable;
   std::vector<std::uint32_t> occurrences;
@@ -107,25 +108,43 @@ RefState ref_initial(const FabricDefinition& definition,
   state.link_known.assign(definition.links.size(), 0);
   state.resource_known.assign(definition.resources.size(), 0);
   state.service_known.assign(definition.services.size(), 0);
+  state.restored_known.assign(definition.resources.size(), 0);
   state.available.assign(definition.resources.size(), 0);
   state.reachable.assign(definition.services.size(), 0);
   state.occurrences.assign(definition.actions.size(), 0);
   for (std::size_t index = 0; index < definition.resources.size(); ++index) {
     state.available[index] = definition.resources[index].capacity;
   }
-  for (const EvidenceFact& fact : request.evidence.facts) {
-    if (!is_valid(fact.kind)) continue;
-    if (fact.subject.kind != expected_subject(fact.kind)) continue;
-    if (fact.source_domain != ref_domain(fact.kind)) continue;
-    if (fact.label != TrustLabel::REAL && fact.label != TrustLabel::SYNTHETIC) continue;
+  // Only an admissible fact counts, for a value and against another one.
+  const auto admissible = [&](const EvidenceFact& fact) {
+    if (!is_valid(fact.kind) || fact.subject.kind != expected_subject(fact.kind)) return false;
+    if (fact.source_domain != ref_domain(fact.kind)) return false;
+    if (fact.label != TrustLabel::REAL && fact.label != TrustLabel::SYNTHETIC) return false;
     const AuthorityBinding* binding = request.authority.find(fact.source_domain);
-    if (binding == nullptr || fact.generation != binding->granted) continue;
+    if (binding == nullptr || fact.generation != binding->granted) return false;
     const std::size_t index = lookup.subject(fact.subject);
-    if (index == static_cast<std::size_t>(-1)) continue;
+    if (index == static_cast<std::size_t>(-1)) return false;
+    switch (fact.kind) {
+      case EvidenceKind::SERVICE_REACHABLE_ENDPOINTS:
+        return fact.value <= definition.services[index].max_reachable;
+      case EvidenceKind::RESOURCE_AVAILABLE_UNITS:
+        return fact.value <= definition.resources[index].capacity;
+      case EvidenceKind::LINK_OPERATIONAL:
+      case EvidenceKind::NODE_OPERATIONAL:
+      case EvidenceKind::RESOURCE_RESTORED:
+        return fact.value <= 1;
+      case EvidenceKind::COUNT:
+        return false;
+    }
+    return false;
+  };
+  for (const EvidenceFact& fact : request.evidence.facts) {
+    if (!admissible(fact)) continue;
+    const std::size_t index = lookup.subject(fact.subject);
     bool superseded = false;
     bool conflicting = false;
     for (const EvidenceFact& other : request.evidence.facts) {
-      if (other.kind != fact.kind || other.subject != fact.subject) continue;
+      if (other.kind != fact.kind || other.subject != fact.subject || !admissible(other)) continue;
       if (other.sequence > fact.sequence) superseded = true;
       if (other.sequence == fact.sequence && other.value != fact.value) conflicting = true;
     }
@@ -154,7 +173,7 @@ RefState ref_initial(const FabricDefinition& definition,
       case EvidenceKind::RESOURCE_RESTORED:
         if (fact.value > 1) continue;
         state.restored[index] = static_cast<std::uint8_t>(fact.value);
-        state.resource_known[index] = 1;
+        state.restored_known[index] = 1;
         break;
       case EvidenceKind::COUNT:
         break;
@@ -223,7 +242,6 @@ RefEvaluation reference_evaluate(const PlanRequest& request,
 
   std::vector<std::vector<std::pair<std::size_t, std::uint32_t>>> holds(
       definition.resources.size());
-  std::uint64_t previous_floor = ref_shortfall(definition, state, false);
   std::uint64_t previous_completeness = ref_shortfall(definition, state, true);
   ObjectiveVector objective{};
 
@@ -266,15 +284,18 @@ RefEvaluation reference_evaluate(const PlanRequest& request,
       return evaluation;
     }
 
+    const RefState before = state;
+    std::map<std::uint64_t, std::uint64_t> used;
     for (const ResourceUse& use : action.resource_uses) {
       const auto resource_it = lookup.resource.find(use.resource.value());
       if (resource_it == lookup.resource.end()) return evaluation;
       const ResourceSpec& resource = definition.resources[resource_it->second];
+      const std::uint64_t units = used[use.resource.value()] += use.units;
       if (resource.kind == ResourceKind::CONSUMABLE) {
         if (state.resource_known[resource_it->second] == 0) return evaluation;
-        if (state.available[resource_it->second] < use.units) return evaluation;
+        if (state.available[resource_it->second] < units) return evaluation;
       } else {
-        std::uint32_t overlapping = use.units;
+        std::uint64_t overlapping = units;
         for (const auto& hold : holds[resource_it->second]) {
           const std::size_t distance = position - hold.first;
           if (distance < resource.hold_steps || (resource.hold_steps == 0 && distance == 0)) {
@@ -322,7 +343,7 @@ RefEvaluation reference_evaluate(const PlanRequest& request,
         }
         case EffectKind::MARK_RESOURCE_RESTORED:
           state.restored[index] = 1;
-          state.resource_known[index] = 1;
+          state.restored_known[index] = 1;
           break;
         case EffectKind::SET_RESOURCE_AVAILABLE:
           if (effect.value < 0 ||
@@ -340,30 +361,33 @@ RefEvaluation reference_evaluate(const PlanRequest& request,
       const auto resource_it = lookup.resource.find(use.resource.value());
       if (resource_it == lookup.resource.end()) return evaluation;
       if (definition.resources[resource_it->second].kind == ResourceKind::CONSUMABLE) {
+        if (state.available[resource_it->second] < use.units) return evaluation;
         state.available[resource_it->second] -= use.units;
       } else {
         holds[resource_it->second].emplace_back(position, use.units);
       }
     }
 
-    const std::uint64_t floor_after = ref_shortfall(definition, state, false);
-    if (floor_after > previous_floor) {
-      ++objective[0];
-      objective[1] += floor_after - previous_floor;
-      return evaluation;  // a step that deepens a floor makes the sequence invalid
+    for (std::size_t index = 0; index < definition.services.size(); ++index) {
+      // A step that deepens the floor of any service makes the sequence invalid.
+      const std::uint64_t floor = definition.services[index].required_reachable;
+      const std::uint64_t was = before.service_known[index] != 0 ? before.reachable[index] : 0;
+      const std::uint64_t is = state.service_known[index] != 0 ? state.reachable[index] : 0;
+      if (is < floor && is < was) return evaluation;
     }
-    previous_floor = floor_after;
     const std::uint64_t completeness_after = ref_shortfall(definition, state, true);
     if (completeness_after > previous_completeness) {
       objective[2] += completeness_after - previous_completeness;
     }
     previous_completeness = completeness_after;
 
-    objective[3] += action.blast_radius;
-    objective[4] += 1;
-    objective[5] += action.disruption;
-    objective[6] += action.cost_units;
-    objective[7] += action.duration_ticks;
+    ObjectiveVector step{};
+    step[3] = action.blast_radius;
+    step[4] = 1;
+    step[5] = action.disruption;
+    step[6] = action.cost_units;
+    step[7] = action.duration_ticks;
+    if (!ObjectiveVector::add(objective, step, &objective)) return evaluation;
     state.occurrences[action_index] += 1;
     ++position;
   }
@@ -379,7 +403,7 @@ RefEvaluation reference_evaluate(const PlanRequest& request,
         if (state.node_known[index] == 0 || state.node_up[index] == 0) return evaluation;
         break;
       case GoalKind::RESOURCE_RESTORED:
-        if (state.resource_known[index] == 0 || state.restored[index] == 0) return evaluation;
+        if (state.restored_known[index] == 0 || state.restored[index] == 0) return evaluation;
         break;
       case GoalKind::SERVICE_REACHABLE_AT_LEAST:
         if (state.service_known[index] == 0) return evaluation;

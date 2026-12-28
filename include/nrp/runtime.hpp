@@ -68,6 +68,8 @@ class Socket {
   Result<std::size_t> recv_some(std::uint8_t* buffer, std::size_t capacity);
   Result<std::size_t> recv_exact_or_eof(std::uint8_t* buffer, std::size_t size, bool* eof);
   Status shutdown_both();
+  /// Tells the peer that nothing more will be sent. Reading goes on.
+  Status shutdown_send();
   void close() noexcept;
 
   std::string peer_description() const { return peer_; }
@@ -269,6 +271,9 @@ class PlanningClient {
   Status read_frame_bytes(std::vector<std::uint8_t>* out);
   Status send_request(FrameType type, const std::vector<std::uint8_t>& payload);
   Status read_response(FrameType expected, std::vector<std::uint8_t>* payload);
+  /// Closes the connection after an answer that cannot be trusted: what follows on the
+  /// stream belongs to no request that could be named.
+  Status abandon(Status reason);
 
   transport::Socket socket_;
   ProtocolLimits limits_{};

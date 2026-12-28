@@ -110,6 +110,10 @@ set_target_properties(network_recovery_planner PROPERTIES
 if(WIN32)
   target_link_libraries(network_recovery_planner PRIVATE ws2_32)
 endif()
+if(NOT MSVC)
+  find_package(Threads REQUIRED)
+  target_link_libraries(network_recovery_planner PUBLIC Threads::Threads)
+endif()
 
 # ---------------------------------------------------------------------------
 # Tools, tests, examples

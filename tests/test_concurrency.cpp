@@ -114,7 +114,7 @@ NRP_TEST(concurrency, service_plans_concurrently_and_stays_deterministic) {
   std::mutex digest_mutex;
   std::vector<std::thread> threads;
   for (int index = 0; index < kThreads; ++index) {
-    threads.emplace_back([&, index] {
+    threads.emplace_back([&] {
       start.arrive_and_wait();
       for (int iteration = 0; iteration < kPerThread; ++iteration) {
         const PlanRequest request =

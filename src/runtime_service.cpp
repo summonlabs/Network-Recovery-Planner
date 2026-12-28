@@ -16,6 +16,7 @@
 #include <cstring>
 #include <deque>
 #include <mutex>
+#include <new>
 #include <thread>
 
 #ifdef _WIN32
@@ -23,6 +24,7 @@
 #include <ws2tcpip.h>
 #else
 #include <arpa/inet.h>
+#include <netdb.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -73,10 +75,18 @@ namespace {
 
 #ifdef _WIN32
 using NativeSocket = SOCKET;
+using TransferSize = int;
 constexpr NativeSocket kInvalidSocket = INVALID_SOCKET;
 #else
 using NativeSocket = int;
+using TransferSize = std::size_t;
 constexpr NativeSocket kInvalidSocket = -1;
+#endif
+
+#ifdef MSG_NOSIGNAL
+constexpr int kSendFlags = MSG_NOSIGNAL;  // a peer that went away must not end the process
+#else
+constexpr int kSendFlags = 0;
 #endif
 
 std::once_flag g_network_once;
@@ -143,7 +153,7 @@ Result<Socket> Socket::connect(const std::string& host, std::uint16_t port) {
   for (addrinfo* entry = results; entry != nullptr; entry = entry->ai_next) {
     const NativeSocket handle = ::socket(entry->ai_family, entry->ai_socktype, entry->ai_protocol);
     if (handle == kInvalidSocket) continue;
-    if (::connect(handle, entry->ai_addr, static_cast<int>(entry->ai_addrlen)) == 0) {
+    if (::connect(handle, entry->ai_addr, static_cast<socklen_t>(entry->ai_addrlen)) == 0) {
       Socket socket;
       socket.handle_ = static_cast<std::uintptr_t>(handle);
       socket.peer_ = host + ":" + service;
@@ -171,9 +181,9 @@ Status Socket::send_all(const std::uint8_t* data, std::size_t size) {
   if (!valid()) return Status::error(StatusCode::CLOSED, "socket is not open");
   std::size_t sent = 0;
   while (sent < size) {
-    const int chunk = static_cast<int>(std::min<std::size_t>(size - sent, 1u << 20));
-    const int result = ::send(static_cast<NativeSocket>(handle_),
-                              reinterpret_cast<const char*>(data + sent), chunk, 0);
+    const auto chunk = static_cast<TransferSize>(std::min<std::size_t>(size - sent, 1u << 20));
+    const auto result = ::send(static_cast<NativeSocket>(handle_),
+                               reinterpret_cast<const char*>(data + sent), chunk, kSendFlags);
     if (result <= 0) return Status::error(StatusCode::IO_ERROR, "send failed");
     sent += static_cast<std::size_t>(result);
   }
@@ -182,9 +192,9 @@ Status Socket::send_all(const std::uint8_t* data, std::size_t size) {
 
 Result<std::size_t> Socket::recv_some(std::uint8_t* buffer, std::size_t capacity) {
   if (!valid()) return Status::error(StatusCode::CLOSED, "socket is not open");
-  const int result = ::recv(static_cast<NativeSocket>(handle_),
-                            reinterpret_cast<char*>(buffer),
-                            static_cast<int>(std::min<std::size_t>(capacity, 1u << 20)), 0);
+  const auto result = ::recv(static_cast<NativeSocket>(handle_),
+                             reinterpret_cast<char*>(buffer),
+                             static_cast<TransferSize>(std::min<std::size_t>(capacity, 1u << 20)), 0);
   if (result < 0) return Status::error(StatusCode::IO_ERROR, "recv failed");
   return static_cast<std::size_t>(result);
 }
@@ -212,6 +222,16 @@ Status Socket::shutdown_both() {
   ::shutdown(static_cast<NativeSocket>(handle_), SD_BOTH);
 #else
   ::shutdown(static_cast<NativeSocket>(handle_), SHUT_RDWR);
+#endif
+  return Status::success();
+}
+
+Status Socket::shutdown_send() {
+  if (!valid()) return Status::error(StatusCode::CLOSED, "socket is not open");
+#ifdef _WIN32
+  ::shutdown(static_cast<NativeSocket>(handle_), SD_SEND);
+#else
+  ::shutdown(static_cast<NativeSocket>(handle_), SHUT_WR);
 #endif
   return Status::success();
 }
@@ -355,6 +375,8 @@ struct PlannerService::Impl {
   bool stopping = false;
 
   mutable std::mutex durable_mutex;
+  /// Taken before every other lock, and only by shutdown().
+  std::mutex shutdown_mutex;
 
   std::atomic<std::uint64_t> requests_accepted{0};
   std::atomic<std::uint64_t> requests_completed{0};
@@ -388,6 +410,41 @@ Status PlannerService::Impl::append_durable(RecordType type,
   return status;
 }
 
+namespace {
+
+/// Digest of the request in its canonical order, the one every outcome is bound to.
+Digest canonical_digest(const PlanRequest& request) {
+  PlanRequest canonical = request;
+  canonical.definition.canonicalise();
+  canonical.evidence.canonicalise();
+  canonical.authority.canonicalise();
+  std::sort(canonical.fences.begin(), canonical.fences.end());
+  return canonical.digest();
+}
+
+/// Plans the request. A bound of the policy that this host has no memory for is a refusal,
+/// not the end of the service.
+PlanningResult plan_within_memory(const Planner& planner, const PlanRequest& request) {
+  try {
+    return planner.plan(request);
+  } catch (const std::bad_alloc&) {
+    PlanningResult refused;
+    refused.request = request.id;
+    refused.coordinator_epoch = request.coordinator_epoch;
+    refused.boot = request.boot;
+    refused.attempt = request.attempt;
+    refused.decision = PlanDecision::REJECTED_EXHAUSTED;
+    refused.request_digest = canonical_digest(request);
+    Explanation explanation;
+    explanation.code = ReasonCode::SEARCH_BUDGET_EXHAUSTED;
+    explanation.text = "the search ran out of memory inside the bounds of the policy";
+    refused.explanations.push_back(explanation);
+    return refused;
+  }
+}
+
+}  // namespace
+
 PlanningResult PlannerService::Impl::run_plan(const PlanRequest& request) {
   // A request scoped to another coordinator epoch or boot incarnation is fenced
   // before anything is planned or persisted: one incarnation never acts under
@@ -399,7 +456,7 @@ PlanningResult PlannerService::Impl::run_plan(const PlanRequest& request) {
     rejected.boot = request.boot;
     rejected.attempt = request.attempt;
     rejected.decision = PlanDecision::REJECTED_FENCED;
-    rejected.request_digest = request.digest();
+    rejected.request_digest = canonical_digest(request);
     Explanation explanation;
     explanation.code = ReasonCode::REQUEST_FENCED_BY_EPOCH;
     explanation.text =
@@ -416,7 +473,7 @@ PlanningResult PlannerService::Impl::run_plan(const PlanRequest& request) {
   attempt_writer.u64(request.attempt.value());
   attempt_writer.u64(request.coordinator_epoch.value());
   attempt_writer.u64(request.boot.value());
-  const Digest request_digest = request.digest();
+  const Digest request_digest = canonical_digest(request);
   attempt_writer.u64(request_digest.hi);
   attempt_writer.u64(request_digest.lo);
   const std::vector<std::uint8_t> attempt_payload = attempt_writer.take();
@@ -443,7 +500,7 @@ PlanningResult PlannerService::Impl::run_plan(const PlanRequest& request) {
     return rejected;
   }
 
-  const PlanningResult result = planner->plan(request);
+  const PlanningResult result = plan_within_memory(*planner, request);
 
   std::vector<std::uint8_t> outcome_payload;
   RecordType outcome_type = RecordType::INFEASIBILITY;
@@ -678,6 +735,7 @@ Status PlannerService::submit_plan(const PlanRequest& request,
 
 Status PlannerService::shutdown() {
   Impl& impl = *impl_;
+  std::lock_guard<std::mutex> one_at_a_time(impl.shutdown_mutex);
   std::deque<Impl::Job> pending;
   {
     std::lock_guard<std::mutex> guard(impl.queue_mutex);
@@ -733,7 +791,10 @@ ServiceStats PlannerService::stats() const {
 
 Epoch PlannerService::epoch() const { return impl_->epoch; }
 BootId PlannerService::boot() const { return impl_->boot; }
-Sequence PlannerService::last_durable_sequence() const { return impl_->last_durable_sequence; }
+Sequence PlannerService::last_durable_sequence() const {
+  std::lock_guard<std::mutex> guard(impl_->durable_mutex);
+  return impl_->last_durable_sequence;
+}
 const RecoveryReport& PlannerService::recovery() const { return impl_->recovery; }
 
 }  // namespace nrp

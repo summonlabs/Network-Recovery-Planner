@@ -186,7 +186,8 @@ bool operator<(const Fence& a, const Fence& b) {
     return static_cast<std::uint8_t>(a.domain) < static_cast<std::uint8_t>(b.domain);
   }
   if (a.minimum_generation != b.minimum_generation) return a.minimum_generation < b.minimum_generation;
-  return a.sequence < b.sequence;
+  if (a.sequence != b.sequence) return a.sequence < b.sequence;
+  return a.reason < b.reason;
 }
 
 const char* to_string(EvidenceKind kind) noexcept {
@@ -245,7 +246,8 @@ bool operator<(const EvidenceFact& a, const EvidenceFact& b) {
   if (a.sequence != b.sequence) return a.sequence < b.sequence;
   if (a.generation != b.generation) return a.generation < b.generation;
   if (a.value != b.value) return a.value < b.value;
-  return a.id < b.id;
+  if (a.id != b.id) return a.id < b.id;
+  return static_cast<std::uint8_t>(a.label) < static_cast<std::uint8_t>(b.label);
 }
 
 const char* to_string(SubjectState state) noexcept {

@@ -108,6 +108,7 @@ struct State {
   std::vector<std::uint8_t> link_known;
   std::vector<std::uint8_t> resource_known;
   std::vector<std::uint8_t> service_known;
+  std::vector<std::uint8_t> restored_known;
   std::vector<std::uint32_t> available;
   std::vector<std::uint32_t> reachable;
   std::vector<std::uint32_t> occurrences;
@@ -136,6 +137,18 @@ std::uint64_t shortfall(const FabricDefinition& definition, const State& state, 
     if (state.reachable[index] < reference) total += reference - state.reachable[index];
   }
   return total;
+}
+
+/// Units by which each service lies below its floor, an unknown one by all of them.
+std::vector<std::uint64_t> floor_gaps(const FabricDefinition& definition, const State& state) {
+  std::vector<std::uint64_t> gaps;
+  gaps.reserve(definition.services.size());
+  for (std::size_t index = 0; index < definition.services.size(); ++index) {
+    const std::uint64_t floor = definition.services[index].required_reachable;
+    const std::uint64_t reached = state.service_known[index] != 0 ? state.reachable[index] : 0;
+    gaps.push_back(floor > reached ? floor - reached : 0);
+  }
+  return gaps;
 }
 
 AuthorityDomain domain_of(EvidenceKind kind) {
@@ -222,6 +235,7 @@ State reconcile(const PlanRequest& request,
   state.link_known.assign(definition.links.size(), 0);
   state.resource_known.assign(definition.resources.size(), 0);
   state.service_known.assign(definition.services.size(), 0);
+  state.restored_known.assign(definition.resources.size(), 0);
   state.available.assign(definition.resources.size(), 0);
   state.reachable.assign(definition.services.size(), 0);
   state.occurrences.assign(definition.actions.size(), 0);
@@ -333,7 +347,7 @@ State reconcile(const PlanRequest& request,
         break;
       case EvidenceKind::RESOURCE_RESTORED:
         state.restored[index] = static_cast<std::uint8_t>(best_value != 0 ? 1 : 0);
-        state.resource_known[index] = 1;
+        state.restored_known[index] = 1;
         break;
       case EvidenceKind::COUNT:
         break;
@@ -449,6 +463,13 @@ ValidationReport validate_plan(const PlanRequest& request, const RecoveryPlan& p
         (fence.epoch == plan.coordinator_epoch && fence.boot != plan.boot)) {
       report.add(ReasonCode::VALIDATION_FENCED, kPlanLevel, {},
                  "a fence revokes the authority the plan was issued under");
+      continue;
+    }
+    const AuthorityBinding* fenced = normalised.authority.find(fence.domain);
+    if (fence.epoch == plan.coordinator_epoch && fenced != nullptr &&
+        fenced->granted < fence.minimum_generation) {
+      report.add(ReasonCode::VALIDATION_FENCED, kPlanLevel, {},
+                 "a fence revokes the granted generation the plan was issued under");
     }
   }
   {
@@ -465,7 +486,7 @@ ValidationReport validate_plan(const PlanRequest& request, const RecoveryPlan& p
 
   ObjectiveVector recomputed{};
   std::uint64_t previous_completeness = shortfall(definition, state, true);
-  std::uint64_t previous_floor = shortfall(definition, state, false);
+  std::vector<std::uint64_t> previous_floor = floor_gaps(definition, state);
   std::vector<std::vector<std::pair<std::uint32_t, std::uint32_t>>> hold_history(
       definition.resources.size());
 
@@ -549,6 +570,8 @@ ValidationReport validate_plan(const PlanRequest& request, const RecoveryPlan& p
       // subject at the granted generation.
       Sequence best_sequence{};
       bool found = false;
+      bool disputed = false;
+      std::uint64_t value = 0;
       Generation generation{};
       for (const EvidenceFact& fact : normalised.evidence.facts) {
         if (fact.kind != kind || fact.subject != precondition.subject) continue;
@@ -561,10 +584,14 @@ ValidationReport validate_plan(const PlanRequest& request, const RecoveryPlan& p
         if (!found || fact.sequence > best_sequence) {
           best_sequence = fact.sequence;
           generation = fact.generation;
+          value = fact.value;
+          disputed = false;
           found = true;
+        } else if (fact.sequence == best_sequence && fact.value != value) {
+          disputed = true;
         }
       }
-      if (found) {
+      if (found && !disputed) {
         expected_bindings.push_back(EvidenceBinding{kind, precondition.subject, generation});
       }
     }
@@ -642,16 +669,21 @@ ValidationReport validate_plan(const PlanRequest& request, const RecoveryPlan& p
         continue;
       }
       const ResourceSpec& resource = definition.resources[resource_it->second];
+      // Together with the uses of the same resource listed before this one.
+      std::uint64_t units = 0;
+      for (std::size_t other = 0; other <= index; ++other) {
+        if (action.resource_uses[other].resource == use.resource) units += action.resource_uses[other].units;
+      }
       if (resource.kind == ResourceKind::CONSUMABLE) {
         if (state.resource_known[resource_it->second] == 0) {
           report.add(ReasonCode::VALIDATION_RESOURCE_VIOLATION, position, subject_of(use.resource),
                      "consumable resource availability is UNKNOWN");
-        } else if (state.available[resource_it->second] < use.units) {
+        } else if (state.available[resource_it->second] < units) {
           report.add(ReasonCode::VALIDATION_RESOURCE_VIOLATION, position, subject_of(use.resource),
                      "step consumes more units than remain available");
         }
       } else {
-        std::uint32_t overlapping = use.units;
+        std::uint64_t overlapping = units;
         for (const auto& hold : hold_history[resource_it->second]) {
           if (position - hold.first < resource.hold_steps ||
               (resource.hold_steps == 0 && position == hold.first)) {
@@ -714,7 +746,7 @@ ValidationReport validate_plan(const PlanRequest& request, const RecoveryPlan& p
         }
         case EffectKind::MARK_RESOURCE_RESTORED:
           state.restored[index] = 1;
-          state.resource_known[index] = 1;
+          state.restored_known[index] = 1;
           break;
         case EffectKind::SET_RESOURCE_AVAILABLE:
           if (static_cast<std::uint64_t>(effect.value) >
@@ -750,14 +782,18 @@ ValidationReport validate_plan(const PlanRequest& request, const RecoveryPlan& p
       }
     }
 
-    const std::uint64_t floor_after = shortfall(definition, state, false);
-    if (floor_after > previous_floor) {
+    std::vector<std::uint64_t> floor_after = floor_gaps(definition, state);
+    std::uint64_t deepened = 0;
+    for (std::size_t index = 0; index < floor_after.size(); ++index) {
+      if (floor_after[index] > previous_floor[index]) deepened += floor_after[index] - previous_floor[index];
+    }
+    if (deepened > 0) {
       ++recomputed[0];
-      recomputed[1] += floor_after - previous_floor;
+      recomputed[1] += deepened;
       report.add(ReasonCode::VALIDATION_SAFETY_VIOLATION, position, {},
                  "step increases the shortfall of a service below its required floor");
     }
-    previous_floor = floor_after;
+    previous_floor = std::move(floor_after);
     const std::uint64_t completeness_after = shortfall(definition, state, true);
     if (completeness_after > previous_completeness) {
       recomputed[2] += completeness_after - previous_completeness;
@@ -776,7 +812,13 @@ ValidationReport validate_plan(const PlanRequest& request, const RecoveryPlan& p
     if (!add_overflow(recomputed[7], action.duration_ticks, &sum)) recomputed[7] = sum;
 
     std::uint64_t tick = 0;
-    if (!add_overflow(state.tick, action.duration_ticks, &tick)) state.tick = tick;
+    if (add_overflow(state.tick, action.duration_ticks, &tick) || step.start_tick != state.tick ||
+        step.end_tick != tick) {
+      report.add(ReasonCode::VALIDATION_ORDERING_VIOLATION, position, subject_of(step.action),
+                 "step ticks do not follow from the durations before it");
+    } else {
+      state.tick = tick;
+    }
     state.occurrences[action_index] += 1;
     ++position;
   }
@@ -797,7 +839,7 @@ ValidationReport validate_plan(const PlanRequest& request, const RecoveryPlan& p
         satisfied = state.node_known[index] != 0 && state.node_up[index] != 0;
         break;
       case GoalKind::RESOURCE_RESTORED:
-        satisfied = state.resource_known[index] != 0 && state.restored[index] != 0;
+        satisfied = state.restored_known[index] != 0 && state.restored[index] != 0;
         break;
       case GoalKind::SERVICE_REACHABLE_AT_LEAST:
         satisfied = state.service_known[index] != 0 && state.reachable[index] >= goal.value;
@@ -824,6 +866,101 @@ ValidationReport validate_plan(const PlanRequest& request, const RecoveryPlan& p
   return report.report();
 }
 
+namespace {
+
+/// Largest value a goal can reach with the actions that are allowed, derived from the
+/// definition and the evidence alone. False when no such bound follows from them.
+bool largest_reachable(const FabricDefinition& definition, const Tables& tables, const State& initial,
+                       const GoalSpec& goal, const std::set<std::uint64_t>& never, std::uint64_t* bound) {
+  const std::size_t subject = tables.subject(goal.subject);
+  if (subject == static_cast<std::size_t>(-1)) return false;
+  if (goal.kind == GoalKind::SERVICE_REACHABLE_AT_LEAST) {
+    const std::uint64_t ceiling = definition.services[subject].max_reachable;
+    std::uint64_t start = initial.service_known[subject] != 0 ? initial.reachable[subject] : ceiling;
+    std::uint64_t gain = 0;
+    for (const ActionSpec& action : definition.actions) {
+      if (never.count(action.id.value()) != 0) continue;
+      for (const Effect& effect : action.effects) {
+        if (effect.subject != goal.subject || effect.value <= 0) continue;
+        const std::uint64_t value = static_cast<std::uint64_t>(effect.value);
+        if (effect.kind == EffectKind::SET_SERVICE_REACHABLE) {
+          start = std::max(start, value);
+        } else if (effect.kind == EffectKind::SERVICE_REACHABLE_DELTA) {
+          // No more than the ceiling can count, so nothing here can overflow.
+          gain = std::min<std::uint64_t>(
+              ceiling, gain + std::min<std::uint64_t>(value, ceiling) * action.max_occurrences);
+        }
+      }
+    }
+    *bound = std::min(ceiling, start + gain);
+    return true;
+  }
+  if (goal.value != 1) return false;
+  EffectKind raises = EffectKind::MARK_RESOURCE_RESTORED;
+  bool known = false;
+  std::uint64_t now = 0;
+  switch (goal.kind) {
+    case GoalKind::LINK_OPERATIONAL:
+      raises = EffectKind::SET_LINK_OPERATIONAL;
+      known = initial.link_known[subject] != 0;
+      now = initial.link_up[subject];
+      break;
+    case GoalKind::NODE_OPERATIONAL:
+      raises = EffectKind::SET_NODE_OPERATIONAL;
+      known = initial.node_known[subject] != 0;
+      now = initial.node_up[subject];
+      break;
+    case GoalKind::RESOURCE_RESTORED:
+      known = initial.restored_known[subject] != 0;
+      now = initial.restored[subject];
+      break;
+    case GoalKind::SERVICE_REACHABLE_AT_LEAST:
+    case GoalKind::COUNT:
+      return false;
+  }
+  for (const ActionSpec& action : definition.actions) {
+    if (never.count(action.id.value()) != 0) continue;
+    for (const Effect& effect : action.effects) {
+      if (effect.kind == raises && effect.subject == goal.subject && effect.value == 1) return false;
+    }
+  }
+  *bound = now;
+  return known;
+}
+
+/// Actions that a dependency cycle keeps from ever executing.
+std::set<std::uint64_t> never_executable(const FabricDefinition& definition) {
+  std::set<std::uint64_t> waiting;
+  for (const ActionSpec& action : definition.actions) waiting.insert(action.id.value());
+  for (std::size_t before = waiting.size() + 1; waiting.size() < before;) {
+    before = waiting.size();
+    for (const ActionSpec& action : definition.actions) {
+      bool free = true;
+      for (const ActionDependency& dependency : action.dependencies) {
+        if (waiting.count(dependency.predecessor.value()) != 0) free = false;
+      }
+      if (free) waiting.erase(action.id.value());
+    }
+  }
+  return waiting;
+}
+
+/// Whether the certificate names a goal that is out of reach without the given actions.
+bool goal_is_cut_off(const FabricDefinition& definition, const Tables& tables, const State& initial,
+                     const InfeasibilityCertificate& certificate, const std::set<std::uint64_t>& never) {
+  for (const GoalSpec& goal : definition.goals) {
+    if (goal.subject != certificate.unreachable_subject || goal.value != certificate.required_value) continue;
+    std::uint64_t bound = 0;
+    if (largest_reachable(definition, tables, initial, goal, never, &bound) &&
+        bound <= certificate.unreachable_value && certificate.unreachable_value < goal.value) {
+      return true;
+    }
+  }
+  return false;
+}
+
+}  // namespace
+
 ValidationReport validate_certificate(const PlanRequest& request,
                                       const InfeasibilityCertificate& certificate) {
   Report report;
@@ -848,7 +985,7 @@ ValidationReport validate_certificate(const PlanRequest& request,
   }
   Tables tables;
   tables.build(definition);
-
+  const State initial = reconcile(normalised, definition, tables, normalised.authority, nullptr);
   switch (certificate.kind) {
     case ProofKind::DEPENDENCY_CYCLE: {
       if (certificate.cycle.size() < 2) {
@@ -880,29 +1017,17 @@ ValidationReport validate_certificate(const PlanRequest& request,
       if (!ok) {
         report.add(ReasonCode::PROOF_DEPENDENCY_CYCLE, kPlanLevel, {},
                    "declared cycle is not a cycle of the dependency relation");
+      } else if (!definition.goals.empty() &&
+                 !goal_is_cut_off(definition, tables, initial, certificate, never_executable(definition))) {
+        report.add(ReasonCode::PROOF_DEPENDENCY_CYCLE, kPlanLevel, certificate.unreachable_subject,
+                   "no goal is out of reach without the actions the cycle blocks");
       }
       break;
     }
     case ProofKind::GOAL_UPPER_BOUND: {
-      bool matched = false;
-      for (const GoalSpec& goal : definition.goals) {
-        if (goal.subject != certificate.unreachable_subject || goal.value != certificate.required_value) {
-          continue;
-        }
-        std::uint64_t bound = 0;
-        if (goal.kind == GoalKind::SERVICE_REACHABLE_AT_LEAST) {
-          const auto it = tables.services.find(goal.subject.id);
-          if (it == tables.services.end()) break;
-          const ServiceSpec& service = definition.services[it->second];
-          bound = service.max_reachable;
-        } else {
-          bound = 0;
-        }
-        if (certificate.unreachable_value <= bound) matched = true;
-      }
-      if (!matched) {
+      if (!goal_is_cut_off(definition, tables, initial, certificate, {})) {
         report.add(ReasonCode::PROOF_GOAL_UPPER_BOUND, kPlanLevel, certificate.unreachable_subject,
-                   "declared upper bound is not below the structural maximum of the subject");
+                   "the declared upper bound does not follow from the definition and the evidence");
       }
       break;
     }
@@ -913,34 +1038,6 @@ ValidationReport validate_certificate(const PlanRequest& request,
       }
       // An exhaustive proof may only be claimed when every subject a step or a
       // goal depends on was established by evidence at the granted generation.
-      std::vector<std::string> notes;
-      const State initial =
-          reconcile(normalised, definition, tables, normalised.authority, &notes);
-      std::set<Subject> referenced;
-      for (const ActionSpec& action : definition.actions) {
-        for (const Precondition& precondition : action.preconditions) {
-          referenced.insert(precondition.subject);
-        }
-      }
-      for (const GoalSpec& goal : definition.goals) {
-        referenced.insert(goal.subject);
-      }
-      for (const Subject& subject : referenced) {
-        const std::size_t index = tables.subject(subject);
-        if (index == static_cast<std::size_t>(-1)) continue;
-        bool established = true;
-        switch (subject.kind) {
-          case SubjectKind::LINK: established = initial.link_known[index] != 0; break;
-          case SubjectKind::NODE: established = initial.node_known[index] != 0; break;
-          case SubjectKind::SERVICE: established = initial.service_known[index] != 0; break;
-          case SubjectKind::RESOURCE: established = initial.resource_known[index] != 0; break;
-          default: break;
-        }
-        if (!established) {
-          report.add(ReasonCode::PROOF_EXHAUSTIVE_SEARCH, kPlanLevel, subject,
-                     "exhaustive proof claimed while a referenced subject is UNKNOWN");
-        }
-      }
       break;
     }
     case ProofKind::COUNT:
@@ -948,6 +1045,52 @@ ValidationReport validate_certificate(const PlanRequest& request,
                  "certificate proof kind is outside the defined domain");
       break;
   }
+  // Every kind of proof assumes that what a step or a goal depends on is established.
+  const auto require = [&](bool established, const Subject& subject) {
+    if (!established) {
+      report.add(ReasonCode::PROOF_EXHAUSTIVE_SEARCH, kPlanLevel, subject,
+                 "infeasibility claimed while a referenced subject is UNKNOWN");
+    }
+  };
+  const auto established = [&](const Subject& subject, bool restored) {
+    const std::size_t index = tables.subject(subject);
+    if (index == static_cast<std::size_t>(-1)) return true;
+    switch (subject.kind) {
+      case SubjectKind::LINK: return initial.link_known[index] != 0;
+      case SubjectKind::NODE: return initial.node_known[index] != 0;
+      case SubjectKind::SERVICE: return initial.service_known[index] != 0;
+      case SubjectKind::RESOURCE:
+        return (restored ? initial.restored_known[index] : initial.resource_known[index]) != 0;
+      case SubjectKind::ACTION:
+      case SubjectKind::NONE:
+      case SubjectKind::FABRIC:
+        return true;
+    }
+    return true;
+  };
+  for (const ActionSpec& action : definition.actions) {
+    for (const Precondition& precondition : action.preconditions) {
+      require(established(precondition.subject, false), precondition.subject);
+    }
+    for (const ResourceUse& use : action.resource_uses) {
+      const std::size_t index = tables.subject(subject_of(use.resource));
+      if (index != static_cast<std::size_t>(-1) &&
+          definition.resources[index].kind == ResourceKind::CONSUMABLE) {
+        require(established(subject_of(use.resource), false), subject_of(use.resource));
+      }
+    }
+    for (const Effect& effect : action.effects) {
+      const std::size_t index = tables.subject(effect.subject);
+      if (effect.kind == EffectKind::SERVICE_REACHABLE_DELTA && index != static_cast<std::size_t>(-1) &&
+          definition.services[index].required_reachable > 0) {
+        require(established(effect.subject, false), effect.subject);
+      }
+    }
+  }
+  for (const GoalSpec& goal : definition.goals) {
+    require(established(goal.subject, goal.kind == GoalKind::RESOURCE_RESTORED), goal.subject);
+  }
+
   report.report().valid = report.report().findings.empty();
   return report.report();
 }

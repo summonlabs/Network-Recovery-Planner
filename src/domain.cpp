@@ -426,6 +426,8 @@ void FabricState::encode(CanonicalWriter& writer) const {
   for (std::uint8_t value : resource_known) writer.u8(value);
   writer.u32(static_cast<std::uint32_t>(service_known.size()));
   for (std::uint8_t value : service_known) writer.u8(value);
+  writer.u32(static_cast<std::uint32_t>(restored_known.size()));
+  for (std::uint8_t value : restored_known) writer.u8(value);
   writer.u64(tick);
 }
 

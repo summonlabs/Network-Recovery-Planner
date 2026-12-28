@@ -66,6 +66,15 @@ bool ChildProcess::start(const std::string& executable,
     return false;
   }
   CloseHandle(information.hThread);
+  // The children end with this program, however it ends.
+  static const HANDLE job = []() {
+    const HANDLE created_job = CreateJobObjectW(nullptr, nullptr);
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    SetInformationJobObject(created_job, JobObjectExtendedLimitInformation, &limits, sizeof(limits));
+    return created_job;
+  }();
+  AssignProcessToJobObject(job, information.hProcess);
   handle_ = information.hProcess;
   pid_ = static_cast<std::uint64_t>(information.dwProcessId);
   stdin_write_ = stdin_write;

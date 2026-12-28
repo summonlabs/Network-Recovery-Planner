@@ -315,8 +315,10 @@ struct FabricState {
   /// unknown value never satisfies a precondition and never proves a goal.
   std::vector<std::uint8_t> node_known;
   std::vector<std::uint8_t> link_known;
+  /// Availability of the resource. Whether it was restored is a fact of its own.
   std::vector<std::uint8_t> resource_known;
   std::vector<std::uint8_t> service_known;
+  std::vector<std::uint8_t> restored_known;
   std::uint64_t tick = 0;
 
   void encode(CanonicalWriter& writer) const;

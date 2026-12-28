@@ -119,11 +119,13 @@ class Rng {
 };
 
 inline int run_all(int argc, char** argv) {
-  const std::string filter = argc > 1 ? argv[1] : std::string();
+  const bool one_case = argc == 3 && std::string(argv[1]) == "--case";
+  const std::string filter = argc > 1 && !one_case ? argv[1] : std::string();
   int executed = 0;
   for (const TestCase& test : registry()) {
     const std::string full = std::string(test.suite) + "." + test.name;
     if (!filter.empty() && full.find(filter) == std::string::npos) continue;
+    if (one_case && std::string(argv[2]) != test.name) continue;
     current_test() = full.c_str();
     const int before = failure_count();
     test.function();
